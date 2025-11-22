@@ -10,27 +10,30 @@ import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
  * 使用 MediaPipe FaceLandmarker 做眼位识别：
  * 1. 检测面部 landmarks（478 点）
- * 2. 计算左右眼 dx/dy
- * 3. 分类 9 宫格方向 + 置信度
- * 4. 以双眼中心为基准做 2:1 裁剪（聚焦眉毛+眼睛+鼻梁上部），并保存 JPEG
+ * 2. 计算左右眼 dx/dy（基于图像像素，不用 EXIF / metadata）
+ * 3. 使用 9 个方向质心做最近邻分类（upLeft/up/.../downRight）
+ * 4. 以双眼中心为基准做 2:1 裁剪，并保存 JPEG
+ *
+ * 特别说明：
+ * - 所有计算基于 Bitmap 中的像素坐标。如果你用软件把图片左右翻转，
+ *   dx 会自动变号（左 → 右），分类结果也会随之变化，完全符合“看到什么就识别什么”的要求。
  */
 class EyePoseProcessor(private val context: Context) {
 
     companion object {
         private const val TAG = "EyePoseProcessor"
         private const val MODEL_FILE = "face_landmarker.task"
-
-        // 阈值，用于方向分类
-        private const val TX = 0.15f
-        private const val TY = 0.15f
 
         // 虹膜与眼睛外轮廓索引（refine_landmarks = true）
         private val LEFT_IRIS = arrayOf(474, 475, 476, 477)
@@ -45,6 +48,31 @@ class EyePoseProcessor(private val context: Context) {
             33, 7, 163, 144, 145, 153, 154, 155,
             133, 173, 157, 158, 159, 160, 161, 246
         )
+
+        /**
+         * 方向质心：来自你刚才标定的 9 张基准图（顺序：upLeft → up → upRight → left → center → right → downLeft → down → downRight）
+         * 这些值是“视觉上看到”的 dx/dy，不依赖任何元数据。
+         */
+        private data class DirectionCentroid(
+            val dir: String,
+            val dx: Float,
+            val dy: Float
+        )
+
+        private val CENTROIDS = listOf(
+            DirectionCentroid("upLeft",   -0.2239f, -0.1593f),
+            DirectionCentroid("up",       -0.0138f, -0.1802f),
+            DirectionCentroid("upRight",   0.2333f, -0.0926f),
+            DirectionCentroid("left",     -0.2755f, -0.0615f),
+            DirectionCentroid("center",   -0.0084f, -0.1152f),
+            DirectionCentroid("right",     0.2231f, -0.0888f),
+            DirectionCentroid("downLeft", -0.0842f, -0.0564f),
+            DirectionCentroid("down",      0.0105f, -0.1093f),
+            DirectionCentroid("downRight", 0.1477f, -0.0427f)
+        )
+
+        // 一个大致的“特征尺度”，用于把距离映射成置信度（纯经验值，可以后再微调）
+        private const val FEATURE_SCALE = 0.4f
     }
 
     data class EyePoseResult(
@@ -107,6 +135,54 @@ class EyePoseProcessor(private val context: Context) {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } else bitmap
         return BitmapImageBuilder(bmp).build()
+    }
+
+    // ---------- 校准模式（保留，方便以后继续调参） ----------
+
+    fun calibrate(samples: List<Pair<String, Bitmap>>): String {
+        val jsonSamples = JSONArray()
+        var matched = 0
+
+        samples.forEachIndexed { index, (fileName, bitmap) ->
+            val result = analyze(bitmap)
+
+            // 这里 expectedDirection 依旧留空，由你外部按顺序解释
+            val expected = null
+
+            val match = false  // 是否匹配由外部工具根据顺序判断，这里统一写 false
+
+            if (match) matched++
+
+            val obj = JSONObject().apply {
+                put("index", index)
+                put("fileName", fileName)
+                put("expectedDirection", expected ?: JSONObject.NULL)
+                put("predictedDirection", result.direction)
+                put("dx", result.dx)
+                put("dy", result.dy)
+                put("confidence", result.confidence)
+                put("match", match)
+                put("error", result.error ?: JSONObject.NULL)
+                put("croppedPath", result.croppedPath ?: JSONObject.NULL)
+            }
+            jsonSamples.put(obj)
+        }
+
+        val total = samples.size
+        val accuracy = if (total > 0) {
+            matched.toDouble() * 100.0 / total.toDouble()
+        } else 0.0
+
+        val summary = JSONObject().apply {
+            put("total", total)
+            put("matched", matched)
+            put("accuracyPercent", String.format("%.1f", accuracy))
+        }
+
+        return JSONObject().apply {
+            put("samples", jsonSamples)
+            put("summary", summary)
+        }.toString(2)
     }
 
     // ---------- 内部实现 ----------
@@ -183,8 +259,11 @@ class EyePoseProcessor(private val context: Context) {
             )
         }
 
+        // 平均左右眼的偏移
         val dx = (dxL + dxR) / 2.0
         val dy = (dyL + dyR) / 2.0
+
+        // 使用视觉质心最近邻分类器
         val (direction, confidence) = classifyDirection(dx.toFloat(), dy.toFloat())
 
         val eyesCenterY = (leftEye.eyeCenterY + rightEye.eyeCenterY) / 2f
@@ -252,45 +331,45 @@ class EyePoseProcessor(private val context: Context) {
 
     private fun computeDxDy(info: EyeInfo): Pair<Double?, Double?> {
         if (info.eyeWidth <= 0f || info.eyeHeight <= 0f) return Pair(null, null)
+
+        // dx、dy 完全基于像素坐标，不读任何 metadata
         val dx = (info.irisCenterX - info.eyeCenterX) / info.eyeWidth
         val dy = (info.irisCenterY - info.eyeCenterY) / info.eyeHeight
+
         return Pair(dx.toDouble(), dy.toDouble())
     }
 
+    /**
+     * 使用 9 个方向的质心做最近邻分类。
+     * 只看当前 dx/dy 与各质心的欧氏距离，距离最近的方向即为输出方向。
+     * 置信度根据“距离有多近”简单映射到 [0.2, 1.0]。
+     */
     private fun classifyDirection(dx: Float, dy: Float): Pair<String, Double> {
-        val horiz = when {
-            dx < -TX -> "left"
-            dx > TX  -> "right"
-            else     -> "center"
-        }
-        val vert = when {
-            dy < -TY -> "up"
-            dy > TY  -> "down"
-            else     -> "center"
+        var bestDir = "center"
+        var bestDist2 = Float.MAX_VALUE
+
+        for (c in CENTROIDS) {
+            val ddx = dx - c.dx
+            val ddy = dy - c.dy
+            val dist2 = ddx * ddx + ddy * ddy
+            if (dist2 < bestDist2) {
+                bestDist2 = dist2
+                bestDir = c.dir
+            }
         }
 
-        val direction = when {
-            vert == "up"   && horiz == "left"   -> "upLeft"
-            vert == "up"   && horiz == "center" -> "up"
-            vert == "up"   && horiz == "right"  -> "upRight"
-            vert == "center" && horiz == "left"   -> "left"
-            vert == "center" && horiz == "center" -> "center"
-            vert == "center" && horiz == "right"  -> "right"
-            vert == "down" && horiz == "left"   -> "downLeft"
-            vert == "down" && horiz == "center" -> "down"
-            else -> "downRight"
-        }
-
-        val maxOffset = maxOf(abs(dx), abs(dy))
-        val raw = (maxOffset - minOf(TX, TY)) * 2f
+        val dist = sqrt(bestDist2)
+        // 简单的置信度映射：距离越近，置信度越高
+        val raw = 1.0f / (1.0f + dist / FEATURE_SCALE)
         val confidence = raw.coerceIn(0.2f, 1.0f).toDouble()
 
-        return Pair(direction, confidence)
+        return bestDir to confidence
     }
 
     /**
      * 2:1 裁剪（宽:高）：
      * 高度使用 faceHeight 的 35%，中心在双眼中心，主要覆盖眉毛+眼睛+鼻梁上部。
+     * 这种构图与医疗九宫格（例如 Output_Sample.jpg）的取景风格一致。
      */
     private fun saveFaceCrop(
         bitmap: Bitmap,
